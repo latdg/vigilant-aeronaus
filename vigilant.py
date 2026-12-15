@@ -8,9 +8,8 @@
 #   · llegeix del Gist el que la vigilància ha acumulat (adsb.lol, adsb.fi i
 #     OpenSky, 35 minuts, fins a 40 km);
 #   · classifica cada aeronau (aeronaus conegudes, plane-alert-db i regles);
-#   · avisa el bot privat latdg_infos (aeronaus no comercials a la zona,
-#     esdeveniments, sobrevols previstos, passos entre revisions i aeronaus que
-#     desapareixen volant baix), amb els mateixos textos que l'Apps Script;
+#   · avisa el bot privat latdg_infos; des del 15.12.2026, només dels
+#     aterratges possibles molt clars dins la zona (NOMES_ATERRATGES_CLARS);
 #   · desa el registre del dia a la branca «dades» d'aquest repo (una fila per
 #     pas de cada aeronau), que llegeixen el tauler i la pàgina del registre.
 #
@@ -60,6 +59,14 @@ GITHUB_ACTUAL_MIN = 4           # posició «actual»: de fa menys de 4 minuts
 GIST_MAX_MINUTS = 10            # dades del Gist més velles: no es fan servir
 HORES_FONT_CAIGUDA = 2          # avís si una font falla durant 2 hores seguides
 AVISAR_COMERCIALS = False
+# 15.12.2026: al bot només hi arriben els aterratges possibles molt clars dins la
+# zona d'avisos: a terra, o volant a 300 m o menys i baixant a 120 m/min o més.
+# La resta (pas, sobrevols, estades, enlairaments, fonts caigudes) només queda
+# al registre i al tauler, com fins ara. Posa-ho a False per tornar a avisar-ho tot.
+NOMES_ATERRATGES_CLARS = True
+ATERRATGE_ALTITUD_M = 300
+ATERRATGE_VERTICAL_MMIN = -120
+NO_AL_BOT = "no s'avisa al bot (només aterratges clars)"
 MINUTS_NOU_PAS = 60             # sense veure-la 60 min, és un pas nou
 DIES_REGISTRE = 60              # dies que es guarden a la branca dades
 
@@ -569,6 +576,20 @@ def enviar(text):
     return "error de Telegram"
 
 
+def aterratge_clar(a):
+    if a["aTerra"]:
+        return True
+    return (a["altitudM"] is not None and a["altitudM"] <= ATERRATGE_ALTITUD_M and
+            a["verticalMmin"] is not None and a["verticalMmin"] <= ATERRATGE_VERTICAL_MMIN)
+
+
+def avisa(text, aterratge=False):
+    """Envia al bot; amb NOMES_ATERRATGES_CLARS, només si és un aterratge clar."""
+    if NOMES_ATERRATGES_CLARS and not aterratge:
+        return NO_AL_BOT
+    return enviar(text)
+
+
 def gist(metode="GET", fitxers=None):
     gid, tok = os.environ.get("GIST_ID", "").strip(), os.environ.get("GIST_TOKEN", "").strip()
     cap = {"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json"}
@@ -732,7 +753,7 @@ def main(carpeta):
         e = estat_fonts.get(idf) or {"desDe": 0, "avisat": False}
         if f.get("ok"):
             if e.get("avisat"):
-                enviar(f"✅ VIGILANT D'AERONAUS\nLa font {nom_font(idf)} torna a respondre.")
+                avisa(f"✅ VIGILANT D'AERONAUS\nLa font {nom_font(idf)} torna a respondre.")
             e = {"desDe": 0, "avisat": False}
         else:
             e["desDe"] = e.get("desDe") or ara_ms
@@ -740,7 +761,7 @@ def main(carpeta):
             if not e["avisat"] and ara_ms - e["desDe"] >= HORES_FONT_CAIGUDA * 3600000:
                 text = (f"⚠️ VIGILANT D'AERONAUS\nLa font {nom_font(idf)} no respon des "
                         f"{'de ' if data_hora(e['desDe']).startswith("l'") else 'd'}{data_hora(e['desDe'])}.\nDarrer error: {e['error']}\nLes altres fonts continuen funcionant.")
-                if enviar(text) != "error de Telegram":
+                if avisa(text) != "error de Telegram":
                     e["avisat"] = True
         estat_fonts[idf] = e
 
@@ -794,7 +815,17 @@ def main(carpeta):
         a["continua"] = bool(reg["avisat"]) and not esdev
 
         avis = ""
-        if esdev or not reg["avisat"] or ara_ms - reg["avisat"] > finestra:
+        if NOMES_ATERRATGES_CLARS:
+            # Només un avís per estada, quan l'aterratge possible és clar.
+            if aterratge_clar(a) and not reg["esdev"].get("aterratge"):
+                a_msg = dict(a, esdeveniment="terra" if a["aTerra"] else "baixant", continua=False)
+                avis = avisa(missatge_aeronau(a_msg), aterratge=True)
+                if avis != "error de Telegram":
+                    reg["avisat"] = ara_ms
+                    reg["esdev"]["aterratge"] = True
+            elif esdev or not reg["avisat"]:
+                avis = NO_AL_BOT
+        elif esdev or not reg["avisat"] or ara_ms - reg["avisat"] > finestra:
             avis = enviar(missatge_aeronau(a))
             if avis != "error de Telegram":
                 reg["avisat"] = ara_ms
@@ -821,7 +852,7 @@ def main(carpeta):
             elif reg_pred and ara_ms - reg_pred["avisat"] < finestra:
                 avis += " (ja avisat)"
             else:
-                resultat = enviar(missatge_sobrevol(a, p))
+                resultat = avisa(missatge_sobrevol(a, p))
                 avis += f" ({resultat})"
                 alerta = True   # com a l'Apps Script: els sobrevols avisats surten al tauler
                 if resultat != "error de Telegram":
@@ -851,7 +882,7 @@ def main(carpeta):
             comercials += 1
             registre.apunta(a, avis, False, ara_ms)
             continue
-        resultat = enviar(missatge_pas(a))
+        resultat = avisa(missatge_pas(a))
         if resultat != "error de Telegram":
             avisos[clau] = {"avisat": ara_ms, "vist": ara_ms}
             passos_avisats += 1
@@ -866,7 +897,8 @@ def main(carpeta):
             continue
         if reg["dist"] > RADI_KM * 0.75 or ara_ms - reg["vist"] > (INTERVAL_MINUTS * 2 + 5) * 60000:
             continue
-        avis = enviar(missatge_desaparegut(hexa, reg))
+        # Amb NOMES_ATERRATGES_CLARS, només confirma un aterratge clar ja avisat.
+        avis = avisa(missatge_desaparegut(hexa, reg), aterratge=bool(reg.get("esdev", {}).get("aterratge")))
         if avis != "error de Telegram":
             reg["esdev"]["desaparegut"] = True
         registre.apunta_desaparegut(hexa, reg, avis)
